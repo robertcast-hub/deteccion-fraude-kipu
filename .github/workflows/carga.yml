@@ -106,7 +106,7 @@ jobs:
           done
 
   publicar-tag:
-    if: github.ref_type == 'tag' && (github.ref_name == 'ep2' || github.ref_name == 'ep3')
+    if: github.ref_type == 'tag' && (github.ref_name == 'ep2' || github.ref_name == 'ep3' || github.ref_name == 'eft')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
