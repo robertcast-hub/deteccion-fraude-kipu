@@ -43,6 +43,7 @@
   .etq{display:flex;gap:6px} .etq span{flex:1;max-width:46px;font-size:11px;color:var(--mut);text-align:center}
   .pill{font-size:11px;padding:2px 7px;border-radius:99px;background:#eef1f6}
   .pill.listo{background:#e5f4e4} .pill.degradado{background:#fbebeb} .pill.pendiente{background:#f9eeda}
+  .pill.ok{background:#e5f4e4} .pill.caido{background:#fbebeb} #m-horas .dia{background:#438DD5}
 </style>
 </head>
 <body>
@@ -101,6 +102,14 @@
     <div class="fila" style="align-items:start">
       <div><h2 style="margin-top:6px">Tasa de bloqueo por día (RF12)</h2><div class="dias" id="dias"></div><div class="etq" id="etq"></div></div>
       <div><h2 style="margin-top:6px">Distribución de decisiones</h2><div id="distribucion" class="vacio">—</div></div>
+    </div>
+  </section>
+  <section class="card wide" id="metricas">
+    <h2>Métricas del sistema · GET /api/metricas <small id="m-generado" class="vacio"></small></h2>
+    <div class="kpis" id="m-kpis"><div class="kpi vacio">sin datos (falta la clave)</div></div>
+    <div class="fila" style="align-items:start">
+      <div><h2 style="margin-top:6px">Predicciones por hora · últimas 24 h</h2><div class="dias" id="m-horas"></div><div class="etq" id="m-etq"></div></div>
+      <div><h2 style="margin-top:6px">Disponibilidad y modelo</h2><div id="m-piezas" class="vacio">—</div><div id="m-modelo" style="margin-top:8px"></div></div>
     </div>
   </section>
   <section class="card wide">
@@ -251,7 +260,38 @@ async function revision() {
   } catch { /* sin clave o dominio caído */ }
 }
 
-function refrescar() { tabla(); estado(); dashboard(); revision(); }
+async function metricas() {
+  // Los números salen del sistema (GET /api/metricas), no se calculan en el navegador
+  try {
+    const m = await api("/metricas");
+    const L = m.latencia_ms, E = m.errores, C = m.caso;
+    const ms = v => v == null ? "—" : `${Number(v).toLocaleString("es-CL")} ms`;
+    $("m-generado").textContent = ` · ${new Date(m.generado_utc).toLocaleTimeString("es-CL")}`;
+    $("m-kpis").innerHTML = [
+      ["Predicciones (24 h)", m.uso.predicciones_24h.toLocaleString("es-CL")],
+      ["Disponibilidad", m.disponibilidad.estado],
+      ["Latencia p50 / p95", `${ms(L.p50)} / ${ms(L.p95)}`],
+      [`p99 (requisito < ${L.requisito_p99} ms)`, `${ms(L.p99)} ${L.cumple_requisito == null ? "" : L.cumple_requisito ? "✔" : "✘"}`],
+      ["Por reserva (IA no respondió)", `${E.tasa_reserva_pct}%`],
+      ["LLM en modo degradado", `${E.tasa_degradado_pct}%`],
+      ["Errores 5xx en /predict", `${E.respuestas_predict.tasa_error_5xx_pct}% de ${E.respuestas_predict.total}`],
+      ["Tasa de bloqueo (24 h)", `${C.tasa_bloqueo_pct}%`],
+      ["Cola de revisión", C.cola_de_revision.toLocaleString("es-CL")],
+    ].map(([t, v]) => `<div class="kpi"><b>${esc(v)}</b><span>${esc(t)}</span></div>`).join("");
+    const horas = m.uso.por_hora, max = Math.max(1, ...horas.map(h => h.predicciones));
+    $("m-horas").innerHTML = horas.map(h => `<div class="dia" style="height:${Math.max(2, 100 * h.predicciones / max)}%"
+      title="${esc(new Date(h.hora).toLocaleString("es-CL"))}: ${h.predicciones} predicciones"></div>`).join("");
+    $("m-etq").innerHTML = horas.map((h, i) => `<span>${i % 3 === 0 ? new Date(h.hora).getHours() + "h" : ""}<br>${h.predicciones || ""}</span>`).join("");
+    $("m-piezas").innerHTML = Object.entries(m.disponibilidad.piezas).map(([k, p]) =>
+      `<span class="pill ${esc(p.estado)}">${esc(k)}: ${esc(p.estado)}</span>`).join(" ");
+    const mo = m.modelo, d = C.decisiones;
+    $("m-modelo").innerHTML = `Modelo <b>${esc(mo.version_modelo || "—")}</b> · umbrales ${esc(mo.version_umbrales || "—")}
+      · entrenado ${esc(mo.fecha_entrenamiento || "sin dato")} · endpoint ${esc(mo.endpoint || "—")}<br>
+      Decisiones 24 h: aprobar ${d.aprobar} · revisar ${d.revisar} · bloquear ${d.bloquear}`;
+  } catch (e) { $("m-kpis").innerHTML = `<div class="kpi vacio">${e.status === 401 ? "Ingrese la clave de API" : "sin datos"}</div>`; }
+}
+
+function refrescar() { tabla(); estado(); dashboard(); revision(); metricas(); }
 
 async function tabla() {
   try {
