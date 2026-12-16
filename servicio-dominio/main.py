@@ -119,6 +119,39 @@ def limite_de_solicitudes(request: Request, x_api_key: Optional[str] = Header(de
 protegida = [Depends(requiere_clave), Depends(limite_de_solicitudes)]
 
 
+# ------------------------------------------------------------------ conteo de respuestas de /predict (para /metricas)
+class ContadorRespuestas:
+    """Cuenta las respuestas de POST /predict por clase (2xx, 4xx, 5xx) desde que arrancó el contenedor.
+    Los 401, 422 y 429 no llegan a la tabla predicciones, así que se cuentan aquí."""
+    def __init__(self):
+        self.desde = datetime.now(timezone.utc)
+        self._n = {"2xx": 0, "4xx": 0, "5xx": 0}
+        self._lock = threading.Lock()
+
+    def sumar(self, status: int) -> None:
+        clase = f"{status // 100}xx"
+        with self._lock:
+            self._n[clase] = self._n.get(clase, 0) + 1
+
+    def foto(self) -> dict:
+        with self._lock:
+            n = dict(self._n)
+        total = sum(n.values())
+        return {"desde_utc": self.desde.isoformat(), "total": total, **n,
+                "tasa_error_5xx_pct": round(100 * n["5xx"] / total, 2) if total else 0.0}
+
+
+contador_predict = ContadorRespuestas()
+
+
+@app.middleware("http")
+async def contar_respuestas_predict(request: Request, call_next):
+    respuesta = await call_next(request)
+    if request.method == "POST" and request.url.path.rstrip("/").endswith(("/predict", "/evaluar")):
+        contador_predict.sumar(respuesta.status_code)
+    return respuesta
+
+
 # ------------------------------------------------------------------ contrato de entrada
 class Transaccion(BaseModel):
     transaccion_id: Optional[str] = Field(default=None, max_length=40)
@@ -285,12 +318,18 @@ def _salud_llm() -> dict:
         return {"estado": "desconocido", "detalle": e.__class__.__name__}
 
 
-@app.get("/health", summary="Estado de cada pieza: base, SageMaker, cola y LLM (pública)")
-def health():
+def estado_de_las_piezas() -> tuple[str, dict]:
+    """El mismo cálculo para GET /health y para la disponibilidad de GET /metricas."""
     piezas = {"base": _salud_base(), "sagemaker": _salud_sagemaker(), "cola": _salud_cola(), "llm": _salud_llm()}
     criticas_ok = piezas["base"]["estado"] == "ok" and piezas["sagemaker"]["estado"] == "ok"
     todo_ok = criticas_ok and all(p["estado"] == "ok" for p in piezas.values())
     estado = "ok" if todo_ok else ("degradado" if piezas["base"]["estado"] == "ok" else "caido")
+    return estado, piezas
+
+
+@app.get("/health", summary="Estado de cada pieza: base, SageMaker, cola y LLM (pública)")
+def health():
+    estado, piezas = estado_de_las_piezas()
     return JSONResponse(status_code=200 if piezas["base"]["estado"] == "ok" else 503,
                         content={"status": estado, "servicio": "servicio-dominio", "piezas": piezas})
 
@@ -442,6 +481,77 @@ def dashboard():
         en_cola = con.execute("""SELECT count(*) AS n FROM predicciones WHERE decision IN ('revisar','bloquear')""").fetchone()["n"]
     return {"transacciones_evaluadas": total, "decisiones": decisiones, "origen": origenes,
             "bloqueo_por_dia": por_dia, "estado_llm": llm, "en_cola_de_revision": en_cola}
+
+
+# ------------------------------------------------------------------ métricas (EFT §2.3)
+# La fecha la entrega el Training Job que produjo el modelo del endpoint (aws/02_entrenar_nam.py). Va en el .env.
+MODELO_FECHA_ENTRENAMIENTO = os.getenv("MODELO_FECHA_ENTRENAMIENTO") or None
+REQUISITO_P99_MS = float(os.getenv("REQUISITO_P99_MS", "100"))          # requisito de rendimiento del caso 3
+# Las 24 horas son las de la serie por hora: desde el inicio de la hora de hace 23 h hasta ahora
+VENTANA_24H = "creado_utc >= date_trunc('hour', now()) - interval '23 hours'"
+
+
+def _pct(parte: int, total: int) -> float:
+    return round(100 * parte / total, 2) if total else 0.0
+
+
+def _ms(valor) -> Optional[float]:
+    return None if valor is None else round(float(valor), 1)
+
+
+@app.get("/metricas", dependencies=protegida,
+         summary="Uso por hora (24 h), disponibilidad, latencia p50/p95/p99, errores, modelo y métricas del caso")
+def metricas():
+    """Todo sale de la tabla predicciones, del mismo cálculo de /health y del conteo de respuestas de /predict.
+    latencia_ms es el tiempo del dominio de punta a punta (base + IA + registro), el mismo que guarda cada predicción."""
+    with pool.connection() as con:
+        por_hora = con.execute(f"""
+            WITH horas AS (SELECT generate_series(date_trunc('hour', now()) - interval '23 hours',
+                                                  date_trunc('hour', now()), interval '1 hour') AS hora)
+            SELECT h.hora, count(p.prediccion_id) AS predicciones
+            FROM horas h LEFT JOIN predicciones p
+                 ON p.creado_utc >= h.hora AND p.creado_utc < h.hora + interval '1 hour'
+            GROUP BY h.hora ORDER BY h.hora""").fetchall()
+        lat = con.execute(f"""
+            SELECT count(latencia_ms) AS n,
+                   percentile_cont(0.50) WITHIN GROUP (ORDER BY latencia_ms) AS p50,
+                   percentile_cont(0.95) WITHIN GROUP (ORDER BY latencia_ms) AS p95,
+                   percentile_cont(0.99) WITHIN GROUP (ORDER BY latencia_ms) AS p99
+            FROM predicciones WHERE {VENTANA_24H}""").fetchone()
+        t = con.execute(f"""
+            SELECT count(*) AS total,
+                   count(*) FILTER (WHERE origen = 'reserva')                   AS reserva,
+                   count(*) FILTER (WHERE decision IN ('revisar','bloquear'))   AS para_llm,
+                   count(*) FILTER (WHERE estado_llm = 'degradado')             AS degradado,
+                   count(*) FILTER (WHERE decision = 'aprobar')                 AS aprobar,
+                   count(*) FILTER (WHERE decision = 'revisar')                 AS revisar,
+                   count(*) FILTER (WHERE decision = 'bloquear')                AS bloquear
+            FROM predicciones WHERE {VENTANA_24H}""").fetchone()
+        cola_revision = con.execute("""SELECT count(*) AS n FROM predicciones
+                                       WHERE decision IN ('revisar','bloquear')""").fetchone()["n"]
+        ultima = con.execute("""SELECT version_modelo, version_umbrales FROM predicciones
+                                WHERE version_modelo IS NOT NULL ORDER BY prediccion_id DESC LIMIT 1""").fetchone() or {}
+
+    estado, piezas = estado_de_las_piezas()
+    sm = piezas["sagemaker"]
+    p99 = _ms(lat["p99"])
+    return {
+        "generado_utc": datetime.now(timezone.utc).isoformat(),
+        "ventana": "últimas 24 horas",
+        "uso": {"predicciones_24h": sum(h["predicciones"] for h in por_hora), "por_hora": por_hora},
+        "disponibilidad": {"estado": estado, "piezas": piezas},
+        "latencia_ms": {"muestras": lat["n"], "p50": _ms(lat["p50"]), "p95": _ms(lat["p95"]), "p99": p99,
+                        "requisito_p99": REQUISITO_P99_MS, "cumple_requisito": None if p99 is None else p99 < REQUISITO_P99_MS},
+        "errores": {"tasa_reserva_pct": _pct(t["reserva"], t["total"]),
+                    "tasa_degradado_pct": _pct(t["degradado"], t["para_llm"]),
+                    "respuestas_predict": contador_predict.foto()},
+        "modelo": {"version_modelo": sm.get("version_modelo") or ultima.get("version_modelo"),
+                   "version_umbrales": ultima.get("version_umbrales"),
+                   "fecha_entrenamiento": MODELO_FECHA_ENTRENAMIENTO, "endpoint": sm.get("endpoint")},
+        "caso": {"decisiones": {"aprobar": t["aprobar"], "revisar": t["revisar"], "bloquear": t["bloquear"]},
+                 "tasa_bloqueo_pct": _pct(t["bloquear"], t["total"]),
+                 "cola_de_revision": cola_revision},
+    }
 
 
 @app.get("/usuarios", dependencies=protegida, include_in_schema=False)

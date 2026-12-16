@@ -7,6 +7,7 @@ Obligatorias de la sección 4.3 del enunciado:
   5. RUT, correo, teléfono y tarjeta pasados por la anonimización: ninguno sobrevive
   6. LLM con 429 o caído -> la predicción responde igual y el estado queda en modo degradado
   4. Ráfaga sobre el límite de solicitudes -> 429
+  7. GET /metricas sin clave -> 401; con clave -> 200 con uso, disponibilidad, latencia, errores, modelo y caso (EFT)
 
 La IA (SageMaker) y NVIDIA se simulan: el pipeline no necesita AWS ni la clave de NVIDIA.
 """
@@ -265,3 +266,46 @@ def test_health_es_publico_y_reporta_cada_pieza():
         assert c.get("/vivo").status_code == 200
     assert r.status_code == 200
     assert set(r.json()["piezas"]) == {"base", "sagemaker", "cola", "llm"}
+
+
+# ------------------------------------------------------------------ 7 · GET /metricas con y sin clave (EFT §4.5)
+def test_7_metricas_sin_clave_responde_401():
+    with TestClient(main.app) as c:
+        assert c.get("/metricas").status_code == 401
+        assert c.get("/metricas", headers={"X-API-Key": "otra"}).status_code == 401
+
+
+@requiere_db
+def test_7_metricas_con_clave_responde_200_y_refleja_la_prediccion(monkeypatch):
+    monkeypatch.setattr(main, "http", ia_que_decide("bloquear", 0.9))
+    monkeypatch.setattr(main, "publicar_en_cola", lambda m: None)
+    monkeypatch.setattr(main, "_salud_sagemaker", lambda: {"estado": "ok", "endpoint": "kipu-test",
+                                                            "estado_endpoint": "InService", "version_modelo": "3.0.0-test"})
+    with TestClient(main.app) as c:
+        antes = c.get("/metricas", headers=H).json()
+        assert c.post("/predict", json=BASE, headers=H).status_code == 200
+        r = c.get("/metricas", headers=H)
+    assert r.status_code == 200, r.text
+    m = r.json()
+    assert {"uso", "disponibilidad", "latencia_ms", "errores", "modelo", "caso"} <= set(m)
+    # uso: la predicción recién hecha aparece, y la serie tiene las 24 horas
+    assert m["uso"]["predicciones_24h"] == antes["uso"]["predicciones_24h"] + 1
+    assert len(m["uso"]["por_hora"]) == 24
+    # latencia: percentiles calculados desde lo registrado
+    lat = m["latencia_ms"]
+    assert lat["muestras"] >= 1 and lat["p50"] <= lat["p95"] <= lat["p99"] and lat["requisito_p99"] == 100
+    # disponibilidad: el mismo cálculo de /health
+    assert set(m["disponibilidad"]["piezas"]) == {"base", "sagemaker", "cola", "llm"}
+    # errores y modelo
+    assert m["errores"]["respuestas_predict"]["2xx"] >= antes["errores"]["respuestas_predict"]["2xx"] + 1
+    assert m["modelo"]["version_modelo"] == "3.0.0-test" and m["modelo"]["endpoint"] == "kipu-test"
+    # métricas del caso 3: distribución de decisiones, tasa de bloqueo y cola de revisión
+    assert m["caso"]["decisiones"]["bloquear"] >= 1 and m["caso"]["cola_de_revision"] >= 1
+    assert 0 < m["caso"]["tasa_bloqueo_pct"] <= 100
+
+
+def test_contador_de_respuestas_cuenta_401_como_4xx():
+    main.contador_predict = main.ContadorRespuestas()
+    with TestClient(main.app) as c:
+        c.post("/predict", json=BASE)
+    assert main.contador_predict.foto()["4xx"] == 1
